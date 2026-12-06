@@ -267,9 +267,10 @@ function viewToday() {
   const v = document.getElementById("view");
   const snap = load(LS.snap, {});
   const changes = [];
-  let html = `<div class="card"><div class="amt-row">想定金額
+  let html = `<div class="card"><div class="amt-row">買う金額の目安
     <input type="number" id="amt" value="${amount}" min="0" step="100">円
-    <span class="muted">で計算中</span></div></div>`;
+    <span class="muted">で計算中</span></div>
+    <div class="note">この金額で、もらえるポイントを計算します。店のページでも変えられます。</div></div>`;
   if (!wallet.length) {
     html += `<div class="card"><b>まず手札を登録すると、あなたのランキングが出ます</b>
       <div class="note">登録はチェックを入れるだけ。カード番号は聞きません。</div>
