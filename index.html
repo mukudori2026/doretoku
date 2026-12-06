@@ -141,15 +141,36 @@ fetch("data.json", { cache: "no-store" }).then(r => { if (!r.ok) throw 0; return
     `${DATA.meta.period}／データ確認: ${DATA.meta.updated}`; render(); })
   .catch(() => {});
 const LS = { wallet: "pg_wallet_v1", usual: "pg_usual_v1", favs: "pg_favs_v1",
-             snap: "pg_snap_v1", amount: "pg_amount_v1" };
+             snap: "pg_snap_v1", amount: "pg_amount_v1", pending: "pg_pending_v1",
+             prates: "pg_prates_v1" };
 const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
 const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
 /* 初期手札はIINOの実手札（2026-12-06申告）。d払いは本人が「チェックしない」ため除外 */
 let wallet = load(LS.wallet, ["smbc", "paypay", "rpay", "rpoint", "rcardgpay", "aeonpay", "quicpay"]);
 let usual = load(LS.usual, "paypay");
-/* 紐付けカードで還元率が決まる決済への個人想定レート（要・公式確認）。
-   QUICPayはセゾンパール・アメックス前提の高還元想定。公開版では利用者が自分で設定する想定 */
-const PERSONAL_RATES = { quicpay: { rate: 2.0, label: "セゾンパール想定" } };
+/* 紐付けカードで還元率が決まる決済への個人想定レート。
+   公式データではなく利用者個人の前提なので、手札画面で表示・変更でき、
+   ランキングでは「確定」ではなく「想定」と明示する */
+const PR_DEFS = [{ key: "quicpay", label: "セゾンパール想定", defRate: 2.0,
+  desc: "QUICPayは店舗により還元が異なり公式値が定まらないため、セゾンパール・アメックス利用を前提にした個人の想定レートです。実際の還元や上限はカード側の条件で確認してください。" }];
+function loadPrates() {
+  const saved = load(LS.prates, null);
+  if (saved) return saved;
+  /* 既存利用者（手札保存済み）は従来の表示を維持するため初期ON。
+     新規利用者はOFFから始め、手札画面で自分で有効化する */
+  const cont = localStorage.getItem(LS.wallet) !== null;
+  const o = {};
+  PR_DEFS.forEach(d => o[d.key] = { rate: d.defRate, on: cont });
+  return o;
+}
+let prates = loadPrates();
+let PERSONAL_RATES = {};
+function refreshPersonalRates() {
+  PERSONAL_RATES = {};
+  PR_DEFS.forEach(d => { const s = prates[d.key];
+    if (s && s.on) PERSONAL_RATES[d.key] = { rate: s.rate, label: d.label }; });
+}
+refreshPersonalRates();
 let favs = load(LS.favs, []);
 let amount = load(LS.amount, 1000);
 let tab = "today", storeCat = "すべて", storeQuery = "", openStoreId = null;
@@ -267,9 +288,15 @@ function viewToday() {
   const v = document.getElementById("view");
   const snap = load(LS.snap, {});
   const changes = [];
-  let html = `<div class="card"><div class="amt-row">買う金額の目安
+  let html = "";
+  if (localStorage.getItem(LS.wallet) === null) {
+    html += `<div class="card" style="border:2px solid #1a7f4b"><b>使い方</b>
+      <div style="margin-top:4px;font-size:15px">① 手札を登録 → ② 店を選ぶ → ③ 今日の正解が出ます</div></div>`;
+  }
+  html += `<div class="card"><div class="amt-row">買う金額の目安
     <input type="number" id="amt" value="${amount}" min="0" step="100">円
     <span class="muted">で計算中</span></div>
+    <div class="disc-chips">${[1000, 3000, 5000, 10000].map(x => `<button data-amt-t="${x}">${x.toLocaleString()}円</button>`).join("")}</div>
     <div class="note">この金額で、もらえるポイントを計算します。店のページでも変えられます。</div></div>`;
   if (!wallet.length) {
     html += `<div class="card"><b>まず手札を登録すると、あなたのランキングが出ます</b>
@@ -280,7 +307,7 @@ function viewToday() {
   if (!favs.length) {
     html += `<div class="card muted">まだお気に入りがありません。「店舗」タブで★を付けると、ここに今日の1位が並びます。</div>`;
   }
-  const newSnap = Object.assign({}, snap);
+  const curSnap = Object.assign({}, snap);
   favs.forEach(id => {
     const s = DATA.stores.find(x => x.id === id); if (!s) return;
     const { rows } = ranking(s);
@@ -289,7 +316,7 @@ function viewToday() {
       : `${top.p.label} ${top.c.rate}%`) : "手札に使える決済なし";
     if (snap[id] && snap[id] !== topDesc)
       changes.push(`${s.name}: 前回「${snap[id]}」→ 今回「${topDesc}」`);
-    newSnap[id] = topDesc;
+    curSnap[id] = topDesc;
     const ok = top && usual && top.p.key === usual;
     html += `<div class="card fav-card" onclick="openStore('${s.id}')">
       <span class="sname">${esc(s.name)}</span>${ok ? '<span class="badge">今日はいつものでOK</span>' : ''}
@@ -297,16 +324,40 @@ function viewToday() {
       ${top && top.c.rate != null ? `<div class="muted">${amount.toLocaleString()}円で約${pt(top.c.base + (top.pres ? top.pres.rate : 0)) + pt(top.c.cond)}pt相当</div>` : ''}
     </div>`;
   });
-  save(LS.snap, newSnap);
+  /* 変化はユーザーが「確認した」を押すまで残す（チラ見で消えないように）。
+     変化がないときだけ基準スナップショットを静かに更新する */
+  let pending = load(LS.pending, null);
+  if (changes.length && !pending) { pending = { items: changes }; save(LS.pending, pending); }
+  if (!changes.length && !pending) save(LS.snap, curSnap);
   html += `<h2 class="sec">前回確認からの変化</h2><div class="card">`;
-  html += changes.length ? changes.map(c => `<div class="change-item">🔄 ${esc(c)}</div>`).join("")
-    : `<div class="muted">前回から変化はありません（初回は次回から表示されます）</div>`;
+  if (pending) {
+    html += pending.items.map(c => `<div class="change-item">🔄 ${esc(c)}</div>`).join("");
+    html += `<p style="margin-top:8px"><button class="btn ghost" onclick="ackChanges()">変化を確認した</button></p>`;
+  } else {
+    html += `<div class="muted">前回から変化はありません（初回は次回から表示されます）</div>`;
+  }
   html += `</div><p class="muted" style="margin-top:10px">${esc(DATA.meta.note)}。ポイントは1pt=1円相当として計算した目安です。</p>`;
   v.innerHTML = html;
   const amt = document.getElementById("amt");
   if (amt) amt.addEventListener("change", () => {
     amount = Math.max(0, parseInt(amt.value || "0", 10)); save(LS.amount, amount); render();
   });
+  document.querySelectorAll("[data-amt-t]").forEach(b => b.onclick = () => {
+    amount = parseInt(b.dataset.amtT, 10); save(LS.amount, amount); render();
+  });
+}
+function ackChanges() {
+  const cur = {};
+  favs.forEach(id => {
+    const s = DATA.stores.find(x => x.id === id); if (!s) return;
+    const { rows } = ranking(s);
+    const top = rows[0];
+    cur[id] = top ? (top.c.rate == null ? `${top.p.label}（還元はカード依存）`
+      : `${top.p.label} ${top.c.rate}%`) : "手札に使える決済なし";
+  });
+  save(LS.snap, cur);
+  localStorage.removeItem(LS.pending);
+  render();
 }
 
 /* ---- 画面: 店舗一覧 ---- */
@@ -359,6 +410,16 @@ function viewStore(s) {
   }
   if (!wallet.length)
     html += `<div class="card muted">手札未登録のため、一般ランキングではなく登録後にあなたの順位が出ます。「手札」タブから登録できます。</div>`;
+  const totalPt = r => r.c.rate == null ? null
+    : pt(r.c.base + (r.pres ? r.pres.rate : 0)) + pt(r.c.cond);
+  let diffInfo = "";
+  if (rows.length > 1) {
+    const t0 = totalPt(rows[0]), t1 = totalPt(rows[1]);
+    if (t0 != null && t1 != null) {
+      if (t0 > t1) diffInfo = `2位の${rows[1].p.label}より +${t0 - t1}pt お得`;
+      else if (t0 === t1) diffInfo = `2位の${rows[1].p.label}と同点（約${t0}pt）`;
+    }
+  }
   rows.forEach((r, i) => {
     const presRate = r.pres ? r.pres.rate : 0;
     const basePt = r.c.rate == null ? null : pt(r.c.base + presRate);
@@ -371,8 +432,11 @@ function viewStore(s) {
       ${r.assumed ? `<span class="badge warn">${esc(r.assumed.label)} ${r.assumed.rate}%</span>` : ''}
       ${r.c.cond > 0 ? '<span class="badge cond">条件付き分あり</span>' : ''}</div>
       ${r.c.rate == null ? '<div class="pt">利用可（還元率は紐付けカード依存）</div>'
+        : r.assumed ? `<div><span class="rate">${r.c.rate}%</span>
+           <span class="pt">想定 約${basePt}pt相当（${esc(r.assumed.label)}・確定ではありません）</span></div>`
         : `<div><span class="rate">${r.c.rate}%</span>
            <span class="pt">確定 約${basePt}pt相当${condPt ? ` ＋ 条件達成で最大+${condPt}pt` : ""}</span></div>`}
+      ${i === 0 && diffInfo ? `<div class="pt" style="font-weight:700;margin-top:4px">${esc(diffInfo)}</div>` : ""}
       ${i === 0 ? `<div class="action-banner">👉 <span class="big">${HOW_ICON[r.p.how] || ""} ${esc(howText(r.p.how))}で払う</span> が正解</div>` : ""}
       ${caution ? `<div class="caution">⚠ 払い方注意：${esc(caution)}</div>` : ""}
       ${r.c.note ? `<div class="note">${esc(r.c.note)}</div>` : ""}`;
@@ -421,10 +485,16 @@ function viewWallet() {
     html += `<button class="btn ghost preset" onclick="applyPreset('${name}')">${name}</button>`;
   });
   html += `</div><div class="note">あとから下のチェックで調整できます。カード番号などは入力しません。</div></div>`;
-  const groups = [["present", "ポイント提示"], ["pay", "決済"]];
-  groups.forEach(([kind, label]) => {
+  const groups = [["present", "ポイント提示"],
+                  ["pay:カード", "クレジットカード"], ["pay:コード", "QRコード決済"],
+                  ["pay:電子マネー", "電子マネー"], ["pay:タッチ", "タッチ決済"]];
+  groups.forEach(([gkey, label]) => {
+    const list = DATA.payments.filter(p => gkey === "present"
+      ? p.kind === "present"
+      : p.kind === "pay" && p.how === gkey.slice(4));
+    if (!list.length) return;
     html += `<h2 class="sec">${label}</h2><div class="card">`;
-    DATA.payments.filter(p => p.kind === kind).forEach(p => {
+    list.forEach(p => {
       html += `<label class="chk"><input type="checkbox" ${wallet.includes(p.key) ? "checked" : ""}
         onchange="togglePay('${p.key}')">
         <span style="border-left:6px solid ${p.color};padding-left:8px">${esc(p.label)}
@@ -437,11 +507,39 @@ function viewWallet() {
   html += pays.length ? pays.map(p => `<label class="chk"><input type="radio" name="usual"
       ${usual === p.key ? "checked" : ""} onchange="setUsual('${p.key}')">${esc(p.label)}</label>`).join("")
     : `<div class="muted">手札に決済を登録すると選べます。</div>`;
+  html += `</div>`;
+  html += `<h2 class="sec">想定レート（あなたの設定）</h2><div class="card">`;
+  PR_DEFS.forEach(d => {
+    const s = prates[d.key] || { rate: d.defRate, on: false };
+    const p = PAY[d.key];
+    html += `<label class="chk"><input type="checkbox" ${s.on ? "checked" : ""}
+      onchange="togglePrate('${d.key}')">
+      <span>${esc(p.label)}を「${esc(d.label)}」として計算する</span></label>
+      <div class="amt-row" style="margin:6px 0">想定レート
+        <input type="number" id="pr-${d.key}" value="${s.rate}" step="0.1" min="0" style="width:90px"
+          onchange="setPrateRate('${d.key}')"> %</div>
+      <div class="note">${esc(d.desc)} ランキングでは「確定」ではなく「想定」と表示されます。</div>`;
+  });
   html += `</div><h2 class="sec">手札データのバックアップ</h2><div class="card">
-    <div class="note">機種変更やキャッシュ消去で手札が消えたとき用。コードを控えておくと復元できます。</div>
+    <details><summary style="font-weight:700;cursor:pointer">バックアップ・復元を開く</summary>
+    <div class="note" style="margin-top:8px">機種変更やキャッシュ消去で手札が消えたとき用。コードを控えておくと復元できます。</div>
     <textarea id="code" rows="3" style="margin-top:8px">${walletCode()}</textarea>
-    <p style="margin-top:8px"><button class="btn ghost" onclick="importCode()">このコードで復元する</button></p></div>`;
+    <p style="margin-top:8px"><button class="btn ghost" onclick="importCode()">このコードで復元する</button></p></details></div>`;
   v.innerHTML = html;
+}
+function togglePrate(key) {
+  const inp = document.getElementById("pr-" + key);
+  const v = inp ? parseFloat(inp.value) : NaN;
+  const def = PR_DEFS.find(d => d.key === key);
+  prates[key] = { rate: isNaN(v) ? (prates[key] ? prates[key].rate : def.defRate) : v,
+                  on: !(prates[key] && prates[key].on) };
+  save(LS.prates, prates); refreshPersonalRates(); render();
+}
+function setPrateRate(key) {
+  const v = parseFloat(document.getElementById("pr-" + key).value);
+  if (isNaN(v) || v < 0) return;
+  prates[key] = { rate: v, on: !!(prates[key] && prates[key].on) };
+  save(LS.prates, prates); refreshPersonalRates(); render();
 }
 function walletCode() {
   return btoa(unescape(encodeURIComponent(JSON.stringify({ w: wallet, u: usual, f: favs }))));
